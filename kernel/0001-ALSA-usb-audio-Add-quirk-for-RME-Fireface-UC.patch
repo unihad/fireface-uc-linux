@@ -1,0 +1,1423 @@
+diff --git a/sound/usb/card.h b/sound/usb/card.h
+index e34d92d57..6e017830b 100644
+--- a/sound/usb/card.h
++++ b/sound/usb/card.h
+@@ -13,6 +13,7 @@ struct audioformat {
+ 	struct list_head list;
+ 	u64 formats;			/* ALSA format bits */
+ 	unsigned int channels;		/* # channels */
++	unsigned int wire_channels;	/* # channels per device frame, if different */
+ 	unsigned int fmt_type;		/* USB audio format type (1-3) */
+ 	unsigned int fmt_bits;		/* number of significant bits */
+ 	unsigned int fmt_sz;		/* overall audio sub frame/slot size */
+@@ -58,6 +59,7 @@ struct snd_urb_ctx {
+ 	int packets;	/* number of packets per urb */
+ 	int queued;	/* queued data bytes by this urb */
+ 	int packet_size[MAX_PACKS_HS]; /* size of packets for next submission */
++	int dev_counter;	/* device sample counter of the matching IN URB, or -1 */
+ 	struct list_head ready_list;
+ };
+ 
+@@ -92,6 +94,7 @@ struct snd_usb_endpoint {
+ 	struct snd_usb_packet_info {
+ 		int packet_size[MAX_PACKS_HS];
+ 		int packets;
++		int dev_counter;	/* see snd_urb_ctx */
+ 	} next_packet[MAX_URBS];
+ 	unsigned int next_packet_head;	/* ring buffer offset to read */
+ 	unsigned int next_packet_queued; /* queued items in the ring buffer */
+@@ -129,6 +132,7 @@ struct snd_usb_endpoint {
+ 	int skip_packets;		/* quirks for devices to ignore the first n packets
+ 					   in a stream */
+ 	bool implicit_fb_sync;		/* syncs with implicit feedback */
++	bool rme_uc_counter;		/* IN header carries a sample counter (RME Fireface UC) */
+ 	bool lowlatency_playback;	/* low-latency playback mode */
+ 	bool need_setup;		/* (re-)need for hw_params? */
+ 	bool need_prepare;		/* (re-)need for prepare? */
+@@ -161,6 +165,9 @@ struct snd_usb_substream {
+ 	unsigned int channels_max;	/* max channels in the all audiofmts */
+ 	unsigned int txfr_quirk:1;	/* allow sub-frame alignment */
+ 	unsigned int tx_length_quirk:1;	/* add length specifier to transfers */
++	unsigned int frame_counter_quirk:1;	/* frame counter in slot 0 of each packet (RME Fireface UC) */
++	unsigned int frame_counter;	/* running value for frame_counter_quirk */
++	unsigned int planar_capture_quirk:1;	/* captured packets are channel-planar (RME Fireface UC) */
+ 	unsigned int fmt_type;		/* USB audio format type (1-3) */
+ 	unsigned int pkt_offset_adj;	/* Bytes to drop from beginning of packets (for non-compliant devices) */
+ 	unsigned int stream_offset_adj;	/* Bytes to drop from beginning of stream (for non-compliant devices) */
+diff --git a/sound/usb/endpoint.c b/sound/usb/endpoint.c
+index 6fbcb1175..8e7037b71 100644
+--- a/sound/usb/endpoint.c
++++ b/sound/usb/endpoint.c
+@@ -489,7 +489,9 @@ int snd_usb_queue_pending_output_urbs(struct snd_usb_endpoint *ep,
+ 			break;
+ 
+ 		/* copy over the length information */
++		ctx->dev_counter = -1;
+ 		if (implicit_fb) {
++			ctx->dev_counter = packet->dev_counter;
+ 			ctx->packets = packet->packets;
+ 			memcpy(ctx->packet_size, packet->packet_size,
+ 			       packet->packets * sizeof(packet->packet_size[0]));
+@@ -834,7 +836,7 @@ snd_usb_endpoint_open(struct snd_usb_audio *chip,
+ 		ep->cur_rate = params_rate(params);
+ 		ep->cur_format = params_format(params);
+ 		ep->cur_frame_bytes = snd_pcm_format_physical_width(ep->cur_format) *
+-			ep->cur_channels / 8;
++			(fp->wire_channels ?: ep->cur_channels) / 8;
+ 		ep->cur_period_frames = params_period_size(params);
+ 		ep->cur_period_bytes = ep->cur_period_frames * ep->cur_frame_bytes;
+ 		ep->cur_buffer_periods = params_periods(params);
+@@ -1240,6 +1242,7 @@ static int data_ep_set_params(struct snd_usb_endpoint *ep)
+ 		struct snd_urb_ctx *u = &ep->urb[i];
+ 		u->index = i;
+ 		u->ep = ep;
++		u->dev_counter = -1;
+ 		u->packets = urb_packs;
+ 		u->buffer_size = maxsize * u->packets;
+ 
+@@ -1746,6 +1749,31 @@ void snd_usb_endpoint_free_all(struct snd_usb_audio *chip)
+  * This function is called from the context of an endpoint that received
+  * the packet and is used to let another endpoint object handle the payload.
+  */
++/*
++ * RME Fireface UC: each IN packet starts with a 4-byte header, bits 0-4 =
++ * frames in the packet, bits 5-15 = device sample counter (mod 2048) at the
++ * first frame of the packet. Return the counter at the first frame of the
++ * URB (empty packets carry no frames, so that is the first non-empty one),
++ * or -1.
++ */
++static int rme_uc_in_counter(const struct urb *urb)
++{
++	unsigned int i;
++	u32 hdr;
++
++	for (i = 0; i < urb->number_of_packets; i++) {
++		const struct usb_iso_packet_descriptor *d = &urb->iso_frame_desc[i];
++
++		if (d->status || d->actual_length < sizeof(hdr))
++			return -1;
++		memcpy(&hdr, urb->transfer_buffer + d->offset, sizeof(hdr));
++		hdr = le32_to_cpu(hdr);
++		if (hdr & 0x1f)
++			return (hdr >> 5) & 0x7ff;
++	}
++	return -1;
++}
++
+ static void snd_usb_handle_sync_urb(struct snd_usb_endpoint *ep,
+ 				    struct snd_usb_endpoint *sender,
+ 				    const struct urb *urb)
+@@ -1808,6 +1836,9 @@ static void snd_usb_handle_sync_urb(struct snd_usb_endpoint *ep,
+ 		 */
+ 
+ 		out_packet->packets = in_ctx->packets;
++		out_packet->dev_counter = -1;
++		if (ep->rme_uc_counter)
++			out_packet->dev_counter = rme_uc_in_counter(urb);
+ 		for (i = 0; i < in_ctx->packets; i++) {
+ 			if (urb->iso_frame_desc[i].status == 0)
+ 				out_packet->packet_size[i] =
+diff --git a/sound/usb/mixer_quirks.c b/sound/usb/mixer_quirks.c
+index 50c42a477..19f50bb9c 100644
+--- a/sound/usb/mixer_quirks.c
++++ b/sound/usb/mixer_quirks.c
+@@ -3796,6 +3796,856 @@ static int snd_rme_digiface_controls_create(struct usb_mixer_interface *mixer)
+ 	return 0;
+ }
+ 
++/*
++ * RME Fireface UC
++ *
++ * Input gains (mic 1/2: 10-65 dB, line/inst 3/4: 0-18 dB in 0.5 dB steps),
++ * input switches (48V on 1/2, +4dBu and Hi-Z on 3/4) and the analog output
++ * levels of outputs 1-8 (7/8 = phones), plus the TotalMix matrix: every
++ * output mixes all 18 inputs and 18 playback channels, followed by a fader.
++ * The device cannot report these settings, so they are set to defaults at
++ * probe and cached in private_value:
++ *   bits 0-11: input/output index, switch bit or matrix address
++ *   bits 12-15: control type
++ *   bits 16-31: current value
++ */
++#define RME_UC_REQ_GAIN		0x1a
++#define RME_UC_REQ_INPUT_BITS	0x17	/* wValue = bits, wIndex = mask */
++#define RME_UC_REQ_MIX		0x12	/* see snd_rme_uc_send() */
++
++#define RME_UC_TYPE_GAIN	0
++#define RME_UC_TYPE_SWITCH	1
++#define RME_UC_TYPE_OUTPUT	2	/* 0x1a, wIndex = output + 4 */
++#define RME_UC_OUTPUT_MAX	63	/* 0 = mute, 57 = 0 dB, 63 = +6 dB */
++#define RME_UC_TYPE_MIX		3	/* 0x12, arg = matrix address */
++#define RME_UC_TYPE_CLOCK	4	/* 0x10 bits 0-2, see below */
++#define RME_UC_TYPE_OPTICAL	5	/* 0x10 bit 10 */
++
++/*
++ * Register 0x10 (masked write: wValue = bits, wIndex = mask) also selects
++ * the clock: bits 0-2 = 1 internal, 2 S/PDIF (coaxial), 4 optical, 6 word
++ * clock; without the selected signal the device runs on its internal clock.
++ * After power-on the device prefers word clock and follows any other input
++ * it finds - with a loopback cable it locked to its own ADAT output and ran
++ * at 32 kHz - so the driver selects the internal clock at probe. Bit 10
++ * switches the optical output from ADAT to S/PDIF.
++ */
++#define RME_UC_REQ_CTRL		0x10
++#define RME_UC_CLOCK_MASK	0x0007
++#define RME_UC_OPTICAL_SPDIF	0x0400
++
++static const u16 snd_rme_uc_clock_bits[] = { 1, 2, 4, 6 };
++
++#define RME_UC_PV(type, arg, val)	(((val) << 16) | ((type) << 12) | (arg))
++#define RME_UC_ARG(pv)			((pv) & 0xfff)
++#define RME_UC_TYPE(pv)			(((pv) >> 12) & 0xf)
++#define RME_UC_VAL(pv)			(((pv) >> 16) & 0xffff)
++
++/*
++ * Matrix: 18 outputs, each mixing 18 inputs (address out * 36 + in) and
++ * 18 playback channels (out * 36 + 18 + pcm); output faders at 0x3e0 + out.
++ * Gains are linear, 0x8000 = 0 dB. Controls use 0.5 dB steps from -65 dB to
++ * +6 dB, 0 = mute; this table holds the linear gain for each step.
++ */
++#define RME_UC_MIX_CH		18
++#define RME_UC_MIX_FADER	0x3e0
++#define RME_UC_MIX_0DB		131
++#define RME_UC_MIX_MAX		143
++
++static const u32 snd_rme_uc_mix_gain[RME_UC_MIX_MAX + 1] = {
++	0, 18, 20, 21, 22, 23, 25, 26,
++	28, 29, 31, 33, 35, 37, 39, 41,
++	44, 46, 49, 52, 55, 58, 62, 65,
++	69, 73, 78, 82, 87, 92, 98, 104,
++	110, 116, 123, 130, 138, 146, 155, 164,
++	174, 184, 195, 207, 219, 232, 246, 260,
++	276, 292, 309, 328, 347, 368, 389, 413,
++	437, 463, 490, 519, 550, 583, 617, 654,
++	693, 734, 777, 823, 872, 924, 978, 1036,
++	1098, 1163, 1232, 1305, 1382, 1464, 1550, 1642,
++	1740, 1843, 1952, 2068, 2190, 2320, 2457, 2603,
++	2757, 2920, 3093, 3277, 3471, 3677, 3894, 4125,
++	4370, 4629, 4903, 5193, 5501, 5827, 6172, 6538,
++	6925, 7336, 7771, 8231, 8719, 9235, 9783, 10362,
++	10976, 11627, 12315, 13045, 13818, 14637, 15504, 16423,
++	17396, 18427, 19519, 20675, 21900, 23198, 24573, 26029,
++	27571, 29205, 30935, 32768, 34710, 36766, 38945, 41252,
++	43697, 46286, 49029, 51934, 55011, 58271, 61723, 65381,
++};
++
++static int snd_rme_uc_send(struct usb_mixer_interface *mixer, unsigned long pv)
++{
++	struct snd_usb_audio *chip = mixer->chip;
++	unsigned int arg = RME_UC_ARG(pv), val = RME_UC_VAL(pv);
++	u16 req, wvalue, windex;
++	u32 gain;
++	int err;
++
++	switch (RME_UC_TYPE(pv)) {
++	case RME_UC_TYPE_GAIN:
++		req = RME_UC_REQ_GAIN;
++		wvalue = val;
++		windex = arg;
++		break;
++	case RME_UC_TYPE_OUTPUT:
++		/* the device takes an attenuation: 0 = +6 dB, 0x3f = mute */
++		req = RME_UC_REQ_GAIN;
++		wvalue = RME_UC_OUTPUT_MAX - val;
++		windex = arg + 4;
++		break;
++	case RME_UC_TYPE_CLOCK:
++		req = RME_UC_REQ_CTRL;
++		wvalue = snd_rme_uc_clock_bits[val];
++		windex = RME_UC_CLOCK_MASK;
++		break;
++	case RME_UC_TYPE_OPTICAL:
++		req = RME_UC_REQ_CTRL;
++		wvalue = val ? RME_UC_OPTICAL_SPDIF : 0;
++		windex = RME_UC_OPTICAL_SPDIF;
++		break;
++	case RME_UC_TYPE_MIX:
++		/* 18-bit gain: upper 16 bits in wValue, lower 2 bits on top of wIndex */
++		req = RME_UC_REQ_MIX;
++		gain = snd_rme_uc_mix_gain[val];
++		wvalue = gain >> 2;
++		windex = ((gain & 3) << 14) | arg;
++		break;
++	default:
++		req = RME_UC_REQ_INPUT_BITS;
++		wvalue = val ? arg : 0;
++		windex = arg;
++		break;
++	}
++
++	CLASS(snd_usb_lock, pm)(chip);
++	if (pm.err < 0)
++		return pm.err;
++
++	err = snd_usb_ctl_msg(chip->dev, usb_sndctrlpipe(chip->dev, 0), req,
++			      USB_DIR_OUT | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
++			      wvalue, windex, NULL, 0);
++	if (err < 0)
++		usb_audio_err(chip, "Fireface UC: control request 0x%02x failed (%d)\n",
++			      req, err);
++	return err;
++}
++
++static void snd_rme_uc_range(unsigned long pv, int *min, int *max)
++{
++	if (RME_UC_TYPE(pv) == RME_UC_TYPE_SWITCH) {
++		*min = 0;
++		*max = 1;
++	} else if (RME_UC_TYPE(pv) == RME_UC_TYPE_OUTPUT) {
++		*min = 0;
++		*max = RME_UC_OUTPUT_MAX;
++	} else if (RME_UC_TYPE(pv) == RME_UC_TYPE_MIX) {
++		*min = 0;
++		*max = RME_UC_MIX_MAX;
++	} else if (RME_UC_TYPE(pv) == RME_UC_TYPE_CLOCK) {
++		*min = 0;
++		*max = ARRAY_SIZE(snd_rme_uc_clock_bits) - 1;
++	} else if (RME_UC_TYPE(pv) == RME_UC_TYPE_OPTICAL) {
++		*min = 0;
++		*max = 1;
++	} else if (RME_UC_ARG(pv) < 2) {	/* mic preamps, 1 dB steps */
++		*min = 10;
++		*max = 65;
++	} else {			/* line/inst inputs, 0.5 dB steps */
++		*min = 0;
++		*max = 36;
++	}
++}
++
++static int snd_rme_uc_info(struct snd_kcontrol *kcontrol,
++			   struct snd_ctl_elem_info *uinfo)
++{
++	int min, max;
++
++	if (RME_UC_TYPE(kcontrol->private_value) == RME_UC_TYPE_SWITCH)
++		return snd_ctl_boolean_mono_info(kcontrol, uinfo);
++
++	snd_rme_uc_range(kcontrol->private_value, &min, &max);
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = min;
++	uinfo->value.integer.max = max;
++	uinfo->value.integer.step = 1;
++	return 0;
++}
++
++static int snd_rme_uc_get(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	ucontrol->value.integer.value[0] = RME_UC_VAL(kcontrol->private_value);
++	return 0;
++}
++
++static int snd_rme_uc_set(struct snd_kcontrol *kcontrol, long val)
++{
++	struct usb_mixer_elem_list *list = snd_kcontrol_chip(kcontrol);
++	unsigned long old = kcontrol->private_value;
++	int min, max, err;
++
++	snd_rme_uc_range(old, &min, &max);
++	if (val < min || val > max)
++		return -EINVAL;
++
++	/*
++	 * Send unchanged values too: the device state was once seen to differ
++	 * from the cache, and rewriting a value is the only way to resync it.
++	 */
++	kcontrol->private_value = RME_UC_PV(RME_UC_TYPE(old), RME_UC_ARG(old), val);
++	err = snd_rme_uc_send(list->mixer, kcontrol->private_value);
++	if (err < 0) {
++		kcontrol->private_value = old;
++		return err;
++	}
++	return val != RME_UC_VAL(old);
++}
++
++static int snd_rme_uc_put(struct snd_kcontrol *kcontrol,
++			  struct snd_ctl_elem_value *ucontrol)
++{
++	return snd_rme_uc_set(kcontrol, ucontrol->value.integer.value[0]);
++}
++
++static int snd_rme_uc_enum_info(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_info *uinfo)
++{
++	static const char *const clock[] = {
++		"Internal", "S/PDIF", "Optical", "Word Clock"
++	};
++	static const char *const optical[] = { "ADAT", "S/PDIF" };
++
++	if (RME_UC_TYPE(kcontrol->private_value) == RME_UC_TYPE_CLOCK)
++		return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(clock), clock);
++	return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(optical), optical);
++}
++
++static int snd_rme_uc_enum_get(struct snd_kcontrol *kcontrol,
++			       struct snd_ctl_elem_value *ucontrol)
++{
++	ucontrol->value.enumerated.item[0] = RME_UC_VAL(kcontrol->private_value);
++	return 0;
++}
++
++static int snd_rme_uc_enum_put(struct snd_kcontrol *kcontrol,
++			       struct snd_ctl_elem_value *ucontrol)
++{
++	return snd_rme_uc_set(kcontrol, ucontrol->value.enumerated.item[0]);
++}
++
++static int snd_rme_uc_resume(struct usb_mixer_elem_list *list)
++{
++	return snd_rme_uc_send(list->mixer, list->kctl->private_value);
++}
++
++static const DECLARE_TLV_DB_SCALE(snd_rme_uc_mic_tlv, 1000, 100, 0);
++static const DECLARE_TLV_DB_SCALE(snd_rme_uc_line_tlv, 0, 50, 0);
++/* measured: 1 dB steps down to -52 dB, coarser below */
++static const DECLARE_TLV_DB_RANGE(snd_rme_uc_out_tlv,
++	0, 4, TLV_DB_SCALE_ITEM(-5960, 157, 1),
++	5, RME_UC_OUTPUT_MAX, TLV_DB_SCALE_ITEM(-5200, 100, 0),
++);
++
++#define RME_UC_GAIN_CTL(xname, idx, xtlv, def) \
++{ \
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
++	.name = xname, \
++	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | \
++		  SNDRV_CTL_ELEM_ACCESS_TLV_READ, \
++	.info = snd_rme_uc_info, \
++	.get = snd_rme_uc_get, \
++	.put = snd_rme_uc_put, \
++	.tlv = { .p = xtlv }, \
++	.private_value = RME_UC_PV(RME_UC_TYPE_GAIN, idx, def), \
++}
++
++#define RME_UC_SWITCH_CTL(xname, bit) \
++{ \
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
++	.name = xname, \
++	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE, \
++	.info = snd_rme_uc_info, \
++	.get = snd_rme_uc_get, \
++	.put = snd_rme_uc_put, \
++	.private_value = RME_UC_PV(RME_UC_TYPE_SWITCH, bit, 0), \
++}
++
++#define RME_UC_ENUM_CTL(xname, type, def) \
++{ \
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
++	.name = xname, \
++	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE, \
++	.info = snd_rme_uc_enum_info, \
++	.get = snd_rme_uc_enum_get, \
++	.put = snd_rme_uc_enum_put, \
++	.private_value = RME_UC_PV(type, 0, def), \
++}
++
++#define RME_UC_OUTPUT_CTL(xname, idx) \
++{ \
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
++	.name = xname, \
++	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | \
++		  SNDRV_CTL_ELEM_ACCESS_TLV_READ, \
++	.info = snd_rme_uc_info, \
++	.get = snd_rme_uc_get, \
++	.put = snd_rme_uc_put, \
++	.tlv = { .p = snd_rme_uc_out_tlv }, \
++	.private_value = RME_UC_PV(RME_UC_TYPE_OUTPUT, idx, 57), \
++}
++
++/* step 0 = mute, step 1 = -65 dB */
++static const DECLARE_TLV_DB_SCALE(snd_rme_uc_mix_tlv, -6550, 50, 1);
++
++static const char * const snd_rme_uc_out_names[RME_UC_MIX_CH] = {
++	"Line 1", "Line 2", "Line 3", "Line 4", "Line 5", "Line 6",
++	"Phones L", "Phones R", "SPDIF L", "SPDIF R",
++	"ADAT 1", "ADAT 2", "ADAT 3", "ADAT 4",
++	"ADAT 5", "ADAT 6", "ADAT 7", "ADAT 8",
++};
++
++static const char * const snd_rme_uc_in_names[RME_UC_MIX_CH] = {
++	"Mic 1", "Mic 2", "Line 3", "Line 4", "Line 5", "Line 6",
++	"Line 7", "Line 8", "SPDIF L", "SPDIF R",
++	"ADAT 1", "ADAT 2", "ADAT 3", "ADAT 4",
++	"ADAT 5", "ADAT 6", "ADAT 7", "ADAT 8",
++};
++
++/*
++ * Default routing, like the device after power-up: playback n to output n,
++ * playback 1/2 also to the phones, inputs muted, faders at 0 dB.
++ */
++static unsigned int snd_rme_uc_mix_default(int out, bool pcm, int ch)
++{
++	if (!pcm)
++		return 0;
++	if (ch == out || (out == 6 && ch == 0) || (out == 7 && ch == 1))
++		return RME_UC_MIX_0DB;
++	return 0;
++}
++
++static int snd_rme_uc_add_mix_ctl(struct usb_mixer_interface *mixer,
++				  const char *name, unsigned int addr,
++				  unsigned int val)
++{
++	struct snd_kcontrol_new knew = {
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.name = name,
++		.access = SNDRV_CTL_ELEM_ACCESS_READWRITE |
++			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
++		.info = snd_rme_uc_info,
++		.get = snd_rme_uc_get,
++		.put = snd_rme_uc_put,
++		.tlv = { .p = snd_rme_uc_mix_tlv },
++		.private_value = RME_UC_PV(RME_UC_TYPE_MIX, addr, val),
++	};
++	int err;
++
++	err = snd_rme_uc_send(mixer, knew.private_value);
++	if (err < 0)
++		return err;
++	return add_single_ctl_with_resume(mixer, 0, snd_rme_uc_resume, &knew, NULL);
++}
++
++static int snd_rme_uc_mix_controls_create(struct usb_mixer_interface *mixer)
++{
++	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
++	int out, ch, err;
++
++	for (out = 0; out < RME_UC_MIX_CH; out++) {
++		for (ch = 0; ch < RME_UC_MIX_CH; ch++) {
++			snprintf(name, sizeof(name), "%s from %s Playback Volume",
++				 snd_rme_uc_out_names[out], snd_rme_uc_in_names[ch]);
++			err = snd_rme_uc_add_mix_ctl(mixer, name, out * 36 + ch,
++						     snd_rme_uc_mix_default(out, false, ch));
++			if (err < 0)
++				return err;
++		}
++		for (ch = 0; ch < RME_UC_MIX_CH; ch++) {
++			snprintf(name, sizeof(name), "%s from PCM %d Playback Volume",
++				 snd_rme_uc_out_names[out], ch + 1);
++			err = snd_rme_uc_add_mix_ctl(mixer, name, out * 36 + 18 + ch,
++						     snd_rme_uc_mix_default(out, true, ch));
++			if (err < 0)
++				return err;
++		}
++		snprintf(name, sizeof(name), "%s Mix Playback Volume",
++			 snd_rme_uc_out_names[out]);
++		err = snd_rme_uc_add_mix_ctl(mixer, name, RME_UC_MIX_FADER + out,
++					     RME_UC_MIX_0DB);
++		if (err < 0)
++			return err;
++	}
++	return 0;
++}
++
++static const struct snd_kcontrol_new snd_rme_uc_controls[] = {
++	RME_UC_GAIN_CTL("Mic 1 Capture Volume", 0, snd_rme_uc_mic_tlv, 10),
++	RME_UC_GAIN_CTL("Mic 2 Capture Volume", 1, snd_rme_uc_mic_tlv, 10),
++	RME_UC_GAIN_CTL("Line 3 Capture Volume", 2, snd_rme_uc_line_tlv, 0),
++	RME_UC_GAIN_CTL("Line 4 Capture Volume", 3, snd_rme_uc_line_tlv, 0),
++	RME_UC_SWITCH_CTL("Mic 1 48V Phantom Power Switch", 0x01),
++	RME_UC_SWITCH_CTL("Mic 2 48V Phantom Power Switch", 0x02),
++	RME_UC_SWITCH_CTL("Line 3 Hi-Z Switch", 0x20),
++	RME_UC_SWITCH_CTL("Line 4 Hi-Z Switch", 0x10),
++	RME_UC_SWITCH_CTL("Line 3 +4dBu Switch", 0x08),
++	RME_UC_SWITCH_CTL("Line 4 +4dBu Switch", 0x04),
++	RME_UC_OUTPUT_CTL("Line Out 1 Playback Volume", 0),
++	RME_UC_OUTPUT_CTL("Line Out 2 Playback Volume", 1),
++	RME_UC_OUTPUT_CTL("Line Out 3 Playback Volume", 2),
++	RME_UC_OUTPUT_CTL("Line Out 4 Playback Volume", 3),
++	RME_UC_OUTPUT_CTL("Line Out 5 Playback Volume", 4),
++	RME_UC_OUTPUT_CTL("Line Out 6 Playback Volume", 5),
++	RME_UC_OUTPUT_CTL("Phones Left Playback Volume", 6),
++	RME_UC_OUTPUT_CTL("Phones Right Playback Volume", 7),
++	RME_UC_ENUM_CTL("Sync Source", RME_UC_TYPE_CLOCK, 0),
++	RME_UC_ENUM_CTL("Optical Output Format", RME_UC_TYPE_OPTICAL, 0),
++};
++
++/*
++ * The rotary encoder on the front panel changes input gains and output
++ * levels inside the device. Each step is reported on the bulk IN endpoint of
++ * interface 4 as a 4-byte event: byte 2 is the new value in the units of
++ * request 0x1a (bit 7 set for output pairs), byte 3 the wIndex of 0x1a
++ * (0-3 = input gains, 4 + output = output levels; outputs move as a pair,
++ * the event names the left channel). Keep the cache in sync, otherwise a
++ * later restore would undo the encoder.
++ */
++#define RME_UC_NOTIFY_EP	0x8b
++#define RME_UC_NOTIFY_LEN	512
++#define RME_UC_NUM_GAINS	4
++#define RME_UC_NUM_OUTPUTS	8
++
++/*
++ * Level meters: the bulk IN endpoint of interface 1 delivers one set of
++ * meters as two 324-byte transfers. A set holds 54 64-bit power values
++ * (mean square, 2^63 = full scale, smoothed by the device) followed by 54
++ * 32-bit peaks (24 bits << 8, held until read), both in the order inputs
++ * 1-18, playback 1-18, outputs 1-18. Reading in pairs keeps the halves
++ * aligned; the second half is recognised by the zero low byte of each peak.
++ */
++#define RME_UC_METER_EP		0x85
++#define RME_UC_METER_LEN	324
++#define RME_UC_METER_CH		54
++#define RME_UC_METER_PEAKS	(RME_UC_METER_CH * 8)	/* offset in the set */
++#define RME_UC_METER_MAX	0x7fffff
++#define RME_UC_METER_CACHE_MS	5	/* peak and RMS readers share one transfer */
++
++struct snd_rme_uc_data {
++	struct snd_kcontrol *gain[RME_UC_NUM_GAINS];
++	struct snd_kcontrol *output[RME_UC_NUM_OUTPUTS];
++	bool ready;	/* events before the defaults are written are stale */
++
++	struct mutex meter_lock;	/* protects the meter fields below */
++	u8 *meter_buf;	/* one set, 2 * RME_UC_METER_LEN */
++	ktime_t meter_time;
++	u32 meter_peak[RME_UC_METER_CH];
++	u32 meter_rms[RME_UC_METER_CH];
++};
++
++static void snd_rme_uc_update(struct usb_mixer_interface *mixer,
++			      struct snd_kcontrol *kctl, int val)
++{
++	unsigned long pv;
++	int min, max;
++
++	if (!kctl)
++		return;
++	pv = kctl->private_value;
++	snd_rme_uc_range(pv, &min, &max);
++	val = clamp(val, min, max);
++	if (RME_UC_VAL(pv) == val)
++		return;
++	kctl->private_value = RME_UC_PV(RME_UC_TYPE(pv), RME_UC_ARG(pv), val);
++	snd_ctl_notify(mixer->chip->card, SNDRV_CTL_EVENT_MASK_VALUE, &kctl->id);
++}
++
++static void snd_rme_uc_event(struct usb_mixer_interface *mixer,
++			     unsigned int val, unsigned int idx)
++{
++	struct snd_rme_uc_data *priv = mixer->private_data;
++	unsigned int out;
++
++	if (!READ_ONCE(priv->ready))
++		return;
++	val &= 0x7f;
++	if (idx < RME_UC_NUM_GAINS) {
++		snd_rme_uc_update(mixer, priv->gain[idx], val);
++	} else if (idx < 4 + RME_UC_NUM_OUTPUTS) {
++		/* attenuation as sent by snd_rme_uc_send() */
++		out = (idx - 4) & ~1;
++		val = RME_UC_OUTPUT_MAX - min(val, RME_UC_OUTPUT_MAX);
++		snd_rme_uc_update(mixer, priv->output[out], val);
++		snd_rme_uc_update(mixer, priv->output[out + 1], val);
++	}
++	/* S/PDIF and ADAT levels (wIndex 12-21) have no control */
++}
++
++static void snd_rme_uc_notify(struct urb *urb)
++{
++	struct usb_mixer_interface *mixer = urb->context;
++	u8 *buf = urb->transfer_buffer;
++	int i;
++
++	if (urb->status == -ENOENT || urb->status == -ECONNRESET ||
++	    urb->status == -ESHUTDOWN || mixer->disconnected)
++		return;
++
++	if (!urb->status)
++		for (i = 0; i + 4 <= urb->actual_length; i += 4)
++			snd_rme_uc_event(mixer, buf[i + 2], buf[i + 3]);
++
++	urb->dev = mixer->chip->dev;
++	usb_submit_urb(urb, GFP_ATOMIC);
++}
++
++static int snd_rme_uc_meter_read(struct usb_mixer_interface *mixer, u8 *buf)
++{
++	struct usb_device *dev = mixer->chip->dev;
++	int len, err;
++
++	err = usb_bulk_msg(dev, usb_rcvbulkpipe(dev, RME_UC_METER_EP), buf,
++			   RME_UC_METER_LEN, &len, 100);
++	if (err < 0)
++		return err;
++	return len == RME_UC_METER_LEN ? 0 : -EPROTO;
++}
++
++static bool snd_rme_uc_meter_is_peaks(const u8 *buf)
++{
++	int i;
++
++	for (i = RME_UC_METER_PEAKS - RME_UC_METER_LEN; i < RME_UC_METER_LEN; i += 4)
++		if (buf[i])
++			return false;
++	return true;
++}
++
++static int snd_rme_uc_meter_update(struct usb_mixer_interface *mixer)
++{
++	struct snd_rme_uc_data *priv = mixer->private_data;
++	u8 *buf = priv->meter_buf, *second = buf + RME_UC_METER_LEN;
++	u64 power;
++	int i, err;
++
++	lockdep_assert_held(&priv->meter_lock);
++	if (ktime_before(ktime_get(),
++			 ktime_add_ms(priv->meter_time, RME_UC_METER_CACHE_MS)))
++		return 0;
++
++	CLASS(snd_usb_lock, pm)(mixer->chip);
++	if (pm.err < 0)
++		return pm.err;
++
++	err = snd_rme_uc_meter_read(mixer, buf);
++	if (!err)
++		err = snd_rme_uc_meter_read(mixer, second);
++	/* started with a second half: shift by one transfer */
++	if (!err && snd_rme_uc_meter_is_peaks(buf) &&
++	    !snd_rme_uc_meter_is_peaks(second)) {
++		memcpy(buf, second, RME_UC_METER_LEN);
++		err = snd_rme_uc_meter_read(mixer, second);
++	}
++	if (err < 0)
++		return err;
++
++	for (i = 0; i < RME_UC_METER_CH; i++) {
++		/* 2^63 = full scale, so sqrt(power >> 17) has 23 bits */
++		power = le64_to_cpup((__le64 *)(buf + i * 8));
++		priv->meter_rms[i] = min(int_sqrt64(power >> 17), RME_UC_METER_MAX);
++		priv->meter_peak[i] =
++			le32_to_cpup((__le32 *)(buf + RME_UC_METER_PEAKS + i * 4)) >> 8;
++	}
++	priv->meter_time = ktime_get();
++	return 0;
++}
++
++static int snd_rme_uc_meter_info(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_info *uinfo)
++{
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = RME_UC_METER_CH;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = RME_UC_METER_MAX;
++	return 0;
++}
++
++static int snd_rme_uc_meter_get(struct snd_kcontrol *kcontrol,
++				struct snd_ctl_elem_value *ucontrol)
++{
++	struct usb_mixer_elem_list *list = snd_kcontrol_chip(kcontrol);
++	struct snd_rme_uc_data *priv = list->mixer->private_data;
++	const u32 *val;
++	int i, err;
++
++	guard(mutex)(&priv->meter_lock);
++	err = snd_rme_uc_meter_update(list->mixer);
++	if (err < 0)
++		return err;
++	val = kcontrol->private_value ? priv->meter_rms : priv->meter_peak;
++	for (i = 0; i < RME_UC_METER_CH; i++)
++		ucontrol->value.integer.value[i] = val[i];
++	return 0;
++}
++
++static const DECLARE_TLV_DB_LINEAR(snd_rme_uc_meter_tlv, TLV_DB_GAIN_MUTE, 0);
++
++static int snd_rme_uc_meter_controls_create(struct usb_mixer_interface *mixer)
++{
++	static const char * const names[] = { "Level Meter Peak", "Level Meter RMS" };
++	struct snd_rme_uc_data *priv = mixer->private_data;
++	struct snd_kcontrol_new knew = {
++		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
++		.access = SNDRV_CTL_ELEM_ACCESS_READ |
++			  SNDRV_CTL_ELEM_ACCESS_VOLATILE |
++			  SNDRV_CTL_ELEM_ACCESS_TLV_READ,
++		.info = snd_rme_uc_meter_info,
++		.get = snd_rme_uc_meter_get,
++		.tlv = { .p = snd_rme_uc_meter_tlv },
++	};
++	struct usb_device *dev = mixer->chip->dev;
++	int i, err;
++
++	if (usb_pipe_type_check(dev, usb_rcvbulkpipe(dev, RME_UC_METER_EP)))
++		return 0;	/* no meters */
++
++	priv->meter_buf = kmalloc(2 * RME_UC_METER_LEN, GFP_KERNEL);
++	if (!priv->meter_buf)
++		return -ENOMEM;
++
++	for (i = 0; i < ARRAY_SIZE(names); i++) {
++		knew.name = names[i];
++		knew.private_value = i;
++		err = add_single_ctl_with_resume(mixer, 0, NULL, &knew, NULL);
++		if (err < 0)
++			return err;
++	}
++	return 0;
++}
++
++/*
++ * Sync status: IN request 0x11, 4 bytes little endian, laid out like the
++ * Fireface UCX status (sound/firewire/fireface/ff-protocol-latter.c):
++ *   bits 0-2: lock of S/PDIF (coaxial), optical, word clock
++ *   bits 4-6: sync, same order
++ *   bits 9-11: current clock (1 S/PDIF, 2 optical, 3 word clock, 7 internal)
++ *   bits 12-15, 16-19, 20-23: detected rate of S/PDIF, optical, word clock
++ *   bits 24-27: current rate
++ * Confirmed with an ADAT loopback: lock/sync and the optical rate follow the
++ * cable, the current clock follows the Sync Source control.
++ */
++#define RME_UC_REQ_STATUS	0x11
++#define RME_UC_STAT_SYNC	0	/* private_value: kind << 4 | input */
++#define RME_UC_STAT_RATE	1
++#define RME_UC_STAT_CUR_RATE	2
++#define RME_UC_STAT_CUR_SOURCE	3
++#define RME_UC_STAT(kind, input)	((kind) << 4 | (input))
++
++static const unsigned int snd_rme_uc_rates[] = {
++	32000, 44100, 48000, 0, 64000, 88200, 96000, 0, 128000, 176400, 192000
++};
++
++static int snd_rme_uc_read_status(struct usb_mixer_interface *mixer, u32 *status)
++{
++	struct snd_usb_audio *chip = mixer->chip;
++	__le32 buf;
++	int err;
++
++	CLASS(snd_usb_lock, pm)(chip);
++	if (pm.err < 0)
++		return pm.err;
++
++	err = snd_usb_ctl_msg(chip->dev, usb_rcvctrlpipe(chip->dev, 0),
++			      RME_UC_REQ_STATUS,
++			      USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_DEVICE,
++			      0, 0, &buf, sizeof(buf));
++	if (err < 0)
++		return err;
++	*status = le32_to_cpu(buf);
++	return 0;
++}
++
++static unsigned int snd_rme_uc_rate_code(u32 code)
++{
++	return code < ARRAY_SIZE(snd_rme_uc_rates) ? snd_rme_uc_rates[code] : 0;
++}
++
++static int snd_rme_uc_status_info(struct snd_kcontrol *kcontrol,
++				  struct snd_ctl_elem_info *uinfo)
++{
++	static const char *const source[] = {
++		"Internal", "S/PDIF", "Optical", "Word Clock"
++	};
++
++	switch (kcontrol->private_value >> 4) {
++	case RME_UC_STAT_SYNC:
++		return snd_rme_sync_state_info(kcontrol, uinfo);
++	case RME_UC_STAT_CUR_SOURCE:
++		return snd_ctl_enum_info(uinfo, 1, ARRAY_SIZE(source), source);
++	}
++	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
++	uinfo->count = 1;
++	uinfo->value.integer.min = 0;
++	uinfo->value.integer.max = 192000;
++	return 0;
++}
++
++static int snd_rme_uc_status_get(struct snd_kcontrol *kcontrol,
++				 struct snd_ctl_elem_value *ucontrol)
++{
++	struct usb_mixer_elem_list *list = snd_kcontrol_chip(kcontrol);
++	unsigned int input = kcontrol->private_value & 0xf;
++	u32 status, src;
++	int err;
++
++	err = snd_rme_uc_read_status(list->mixer, &status);
++	if (err < 0)
++		return err;
++
++	switch (kcontrol->private_value >> 4) {
++	case RME_UC_STAT_SYNC:
++		/* 0 = no lock, 1 = lock, 2 = sync */
++		ucontrol->value.enumerated.item[0] =
++			!(status & BIT(input)) ? 0 : (status & BIT(input + 4)) ? 2 : 1;
++		break;
++	case RME_UC_STAT_RATE:
++		/* the rate field reads 0 (= 32 kHz) without a signal */
++		ucontrol->value.integer.value[0] = !(status & BIT(input)) ? 0 :
++			snd_rme_uc_rate_code((status >> (12 + 4 * input)) & 0xf);
++		break;
++	case RME_UC_STAT_CUR_RATE:
++		ucontrol->value.integer.value[0] =
++			snd_rme_uc_rate_code((status >> 24) & 0xf);
++		break;
++	default:
++		src = (status >> 9) & 7;
++		ucontrol->value.enumerated.item[0] = src >= 1 && src <= 3 ? src : 0;
++		break;
++	}
++	return 0;
++}
++
++#define RME_UC_STATUS_CTL(xname, kind, input) \
++{ \
++	.iface = SNDRV_CTL_ELEM_IFACE_MIXER, \
++	.name = xname, \
++	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE, \
++	.info = snd_rme_uc_status_info, \
++	.get = snd_rme_uc_status_get, \
++	.private_value = RME_UC_STAT(kind, input), \
++}
++
++static const struct snd_kcontrol_new snd_rme_uc_status_controls[] = {
++	RME_UC_STATUS_CTL("Current Sync Source", RME_UC_STAT_CUR_SOURCE, 0),
++	RME_UC_STATUS_CTL("Current Rate", RME_UC_STAT_CUR_RATE, 0),
++	RME_UC_STATUS_CTL("SPDIF Sync", RME_UC_STAT_SYNC, 0),
++	RME_UC_STATUS_CTL("SPDIF Rate", RME_UC_STAT_RATE, 0),
++	RME_UC_STATUS_CTL("Optical Sync", RME_UC_STAT_SYNC, 1),
++	RME_UC_STATUS_CTL("Optical Rate", RME_UC_STAT_RATE, 1),
++	RME_UC_STATUS_CTL("Word Clock Sync", RME_UC_STAT_SYNC, 2),
++	RME_UC_STATUS_CTL("Word Clock Rate", RME_UC_STAT_RATE, 2),
++};
++
++static void snd_rme_uc_private_free(struct usb_mixer_interface *mixer)
++{
++	struct snd_rme_uc_data *priv = mixer->private_data;
++
++	kfree(priv->meter_buf);
++	kfree(priv);
++	mixer->private_data = NULL;
++}
++
++static int snd_rme_uc_init_notify(struct usb_mixer_interface *mixer)
++{
++	struct usb_device *dev = mixer->chip->dev;
++	unsigned int pipe = usb_rcvbulkpipe(dev, RME_UC_NOTIFY_EP);
++	void *buf;
++
++	if (mixer->urb || usb_pipe_type_check(dev, pipe))
++		return 0;	/* no encoder events, the controls still work */
++
++	buf = kmalloc(RME_UC_NOTIFY_LEN, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++	mixer->urb = usb_alloc_urb(0, GFP_KERNEL);
++	if (!mixer->urb) {
++		kfree(buf);
++		return -ENOMEM;
++	}
++	usb_fill_bulk_urb(mixer->urb, dev, pipe, buf, RME_UC_NOTIFY_LEN,
++			  snd_rme_uc_notify, mixer);
++	return usb_submit_urb(mixer->urb, GFP_KERNEL);
++}
++
++static int snd_rme_uc_controls_create(struct usb_mixer_interface *mixer)
++{
++	struct snd_rme_uc_data *priv;
++	struct usb_mixer_elem_list *list;
++	unsigned long pv;
++	int err, i;
++
++	/*
++	 * Fixed card ID; from the short name "Fireface UC" the core would make
++	 * "UC". Keeps an ID given with the "id" module option.
++	 */
++	snd_card_set_id(mixer->chip->card, "FirefaceUC");
++
++	priv = kzalloc_obj(*priv);
++	if (!priv)
++		return -ENOMEM;
++	mutex_init(&priv->meter_lock);
++	mixer->private_data = priv;
++	mixer->private_free = snd_rme_uc_private_free;
++
++	/*
++	 * Listen first and drop what arrives until the defaults are written:
++	 * the device keeps events that happened while nobody was reading.
++	 */
++	err = snd_rme_uc_init_notify(mixer);
++	if (err < 0)
++		return err;
++
++	for (i = 0; i < ARRAY_SIZE(snd_rme_uc_controls); ++i) {
++		/* Bring the device into the default (cached) state */
++		pv = snd_rme_uc_controls[i].private_value;
++		err = snd_rme_uc_send(mixer, pv);
++		if (err < 0)
++			goto stop;
++		err = add_single_ctl_with_resume(mixer, 0, snd_rme_uc_resume,
++						 &snd_rme_uc_controls[i], &list);
++		if (err < 0)
++			goto stop;
++		if (RME_UC_TYPE(pv) == RME_UC_TYPE_GAIN)
++			priv->gain[RME_UC_ARG(pv)] = list->kctl;
++		else if (RME_UC_TYPE(pv) == RME_UC_TYPE_OUTPUT)
++			priv->output[RME_UC_ARG(pv)] = list->kctl;
++	}
++
++	err = snd_rme_uc_mix_controls_create(mixer);
++	if (err < 0)
++		goto stop;
++
++	err = snd_rme_uc_meter_controls_create(mixer);
++	if (err < 0)
++		goto stop;
++
++	for (i = 0; i < ARRAY_SIZE(snd_rme_uc_status_controls); i++) {
++		err = add_single_ctl_with_resume(mixer, 0, NULL,
++						 &snd_rme_uc_status_controls[i], NULL);
++		if (err < 0)
++			goto stop;
++	}
++
++	WRITE_ONCE(priv->ready, true);
++	return 0;
++
++stop:
++	usb_kill_urb(mixer->urb);
++	return err;
++}
++
+ /*
+  * Pioneer DJ / AlphaTheta DJM Mixers
+  *
+@@ -4486,6 +5336,10 @@ int snd_usb_mixer_apply_create_quirk(struct usb_mixer_interface *mixer)
+ 	case USB_ID(0x2a39, 0x3fa0): /* RME Digiface USB (alternate) */
+ 		err = snd_rme_digiface_controls_create(mixer);
+ 		break;
++	case USB_ID(0x0424, 0x3fc6): /* RME Fireface UC (old firmware) */
++	case USB_ID(0x2a39, 0x3fc6): /* RME Fireface UC */
++		err = snd_rme_uc_controls_create(mixer);
++		break;
+ 	case USB_ID(0x2b73, 0x0017): /* Pioneer DJ DJM-250MK2 */
+ 		err = snd_djm_controls_create(mixer, SND_DJM_250MK2_IDX);
+ 		break;
+diff --git a/sound/usb/pcm.c b/sound/usb/pcm.c
+index 682b6c1fe..c13926d72 100644
+--- a/sound/usb/pcm.c
++++ b/sound/usb/pcm.c
+@@ -1316,11 +1316,38 @@ static int snd_usb_pcm_close(struct snd_pcm_substream *substream)
+  * To avoid inconsistencies when updating hwptr_done, we use double buffering
+  * for all URBs.
+  */
++/*
++ * RME Fireface UC: each captured packet holds all samples of channel 0,
++ * then all samples of channel 1, and so on. Copy it to the ring buffer in
++ * the interleaved layout ALSA expects. The device sends fewer channels at
++ * double and quad speed (fewer ADAT channels); the missing ones read as
++ * silence, so the PCM keeps the same channels at every rate. Samples are
++ * 32 bits wide; pos is frame aligned, and the buffer holds whole frames.
++ */
++static void copy_planar_capture(struct snd_usb_substream *subs,
++				const unsigned char *cp, unsigned int pos,
++				unsigned int frames, unsigned int src_channels)
++{
++	struct snd_pcm_runtime *runtime = subs->pcm_substream->runtime;
++	const u32 *src = (const u32 *)cp;
++	unsigned int f, c;
++	u32 *dst;
++
++	for (f = 0; f < frames; f++) {
++		dst = (u32 *)(runtime->dma_area + pos);
++		for (c = 0; c < runtime->channels; c++)
++			dst[c] = c < src_channels ? src[c * frames + f] : 0;
++		pos += runtime->channels * sizeof(u32);
++		if (pos >= subs->buffer_bytes)
++			pos -= subs->buffer_bytes;
++	}
++}
++
+ static void retire_capture_urb(struct snd_usb_substream *subs,
+ 			       struct urb *urb)
+ {
+ 	struct snd_pcm_runtime *runtime = subs->pcm_substream->runtime;
+-	unsigned int stride, frames, bytes, oldptr;
++	unsigned int stride, frames, bytes, oldptr, pkt_frames;
+ 	int i, period_elapsed = 0;
+ 	unsigned char *cp;
+ 	int current_frame_number;
+@@ -1343,15 +1370,22 @@ static void retire_capture_urb(struct snd_usb_substream *subs,
+ 			bytes -= adj;
+ 			subs->stream_offset_adj -= adj;
+ 		}
+-		frames = bytes / stride;
+-		if (!subs->txfr_quirk)
+-			bytes = frames * stride;
+-		if (bytes % (runtime->sample_bits >> 3) != 0) {
+-			int oldbytes = bytes;
+-			bytes = frames * stride;
+-			dev_warn_ratelimited(&subs->dev->dev,
+-				 "Corrected urb data len. %d->%d\n",
+-							oldbytes, bytes);
++		if (subs->planar_capture_quirk) {
++			/* device frames differ from PCM frames, see above */
++			pkt_frames = bytes / subs->data_endpoint->stride;
++			bytes = pkt_frames * stride;
++		} else {
++			frames = bytes / stride;
++			if (!subs->txfr_quirk)
++				bytes = frames * stride;
++			if (bytes % (runtime->sample_bits >> 3) != 0) {
++				int oldbytes = bytes;
++
++				bytes = frames * stride;
++				dev_warn_ratelimited(&subs->dev->dev,
++						     "Corrected urb data len. %d->%d\n",
++						     oldbytes, bytes);
++			}
+ 		}
+ 		/* update the current pointer */
+ 		scoped_guard(spinlock_irqsave, &subs->lock) {
+@@ -1370,7 +1404,10 @@ static void retire_capture_urb(struct snd_usb_substream *subs,
+ 			subs->last_frame_number = current_frame_number;
+ 		}
+ 		/* copy a data chunk */
+-		if (oldptr + bytes > subs->buffer_bytes) {
++		if (subs->planar_capture_quirk) {
++			copy_planar_capture(subs, cp, oldptr, pkt_frames,
++					    subs->data_endpoint->stride / sizeof(u32));
++		} else if (oldptr + bytes > subs->buffer_bytes) {
+ 			unsigned int bytes1 = subs->buffer_bytes - oldptr;
+ 
+ 			memcpy(runtime->dma_area + oldptr, cp, bytes1);
+@@ -1517,6 +1554,76 @@ static unsigned int copy_to_urb_quirk(struct snd_usb_substream *subs,
+ 	return bytes;
+ }
+ 
++/*
++ * RME Fireface UC: the PCM has the same channels at every rate; a device
++ * frame starts with a reserved slot, followed by fewer channels at double
++ * and quad speed (fewer ADAT channels). Copy the channels that fit; the
++ * reserved slot is filled below.
++ */
++static void copy_to_urb_rme_uc(struct snd_usb_substream *subs, struct urb *urb,
++			       unsigned int stride, unsigned int frames)
++{
++	struct snd_pcm_runtime *runtime = subs->pcm_substream->runtime;
++	unsigned int frame_bytes = frames_to_bytes(runtime, 1);
++	unsigned int copy = min_t(unsigned int, stride - sizeof(u32), frame_bytes);
++	unsigned int pos = subs->hwptr_done, f;
++	u8 *dst = urb->transfer_buffer;
++
++	for (f = 0; f < frames; f++) {
++		memcpy(dst + f * stride + sizeof(u32), runtime->dma_area + pos, copy);
++		pos += frame_bytes;
++		if (pos >= subs->buffer_bytes)
++			pos -= subs->buffer_bytes;
++	}
++	urb_ctx_queue_advance(subs, urb, frames * frame_bytes);
++}
++
++/*
++ * RME Fireface UC: the first sample slot of every frame is reserved.
++ * The device expects a running frame counter (modulo 8192) in this slot
++ * of the first frame of each packet and plays nothing without it.
++ */
++#define RME_UC_OUT_AHEAD	32	/* frames, see below */
++
++static void fill_playback_urb_frame_counter(struct snd_usb_substream *subs,
++					    struct urb *urb, int stride)
++{
++	struct snd_urb_ctx *ctx = urb->context;
++	unsigned int i, f, frames;
++	__le32 val;
++
++	/*
++	 * Tag the URB with the device counter of the matching IN URB plus a
++	 * fixed distance, like the macOS driver. The device sorts the samples
++	 * into 64-frame blocks by this value; starting from 0 instead made the
++	 * latency depend on the stream start timing (206-275 frames). Measured
++	 * at 32-128 frames per period and 44.1/48 kHz: distances below ~24
++	 * occasionally land one block late, 32 is stable and gives a constant
++	 * round trip of 227 frames at 48 kHz.
++	 * The device counter is only 11 bits wide, so adjust our 13-bit counter
++	 * by the smallest step that matches it.
++	 */
++	if (ctx->dev_counter >= 0) {
++		int want = (ctx->dev_counter + RME_UC_OUT_AHEAD) & 0x7ff;
++		int delta = ((want - (int)subs->frame_counter) & 0x7ff);
++
++		if (delta >= 0x400)
++			delta -= 0x800;
++		subs->frame_counter = (subs->frame_counter + delta) & 0x1fff;
++	}
++
++	for (i = 0; i < urb->number_of_packets; i++) {
++		void *pkt = urb->transfer_buffer + urb->iso_frame_desc[i].offset;
++
++		frames = urb->iso_frame_desc[i].length / stride;
++		for (f = 0; f < frames; f++) {
++			val = cpu_to_le32(f ? 0 : subs->frame_counter);
++			memcpy(pkt + f * stride, &val, sizeof(val));
++		}
++		subs->frame_counter = (subs->frame_counter + frames) & 0x1fff;
++	}
++}
++
+ static int prepare_playback_urb(struct snd_usb_substream *subs,
+ 				struct urb *urb,
+ 				bool in_stream_lock)
+@@ -1608,13 +1715,18 @@ static int prepare_playback_urb(struct snd_usb_substream *subs,
+ 			fill_playback_urb_dsd_bitrev(subs, urb, bytes);
+ 		} else {
+ 			/* usual PCM */
+-			if (!subs->tx_length_quirk)
++			if (subs->frame_counter_quirk)
++				copy_to_urb_rme_uc(subs, urb, stride, frames);
++			else if (!subs->tx_length_quirk)
+ 				copy_to_urb(subs, urb, 0, stride, bytes);
+ 			else
+ 				bytes = copy_to_urb_quirk(subs, urb, stride, bytes);
+ 			/* bytes is now amount of outgoing data */
+ 		}
+ 
++		if (subs->frame_counter_quirk)
++			fill_playback_urb_frame_counter(subs, urb, stride);
++
+ 		subs->last_frame_number = usb_get_current_frame_number(subs->dev);
+ 
+ 		if (subs->trigger_tstamp_pending_update) {
+diff --git a/sound/usb/quirks-table.h b/sound/usb/quirks-table.h
+index eafc0d73c..6cc88947a 100644
+--- a/sound/usb/quirks-table.h
++++ b/sound/usb/quirks-table.h
+@@ -3900,5 +3900,107 @@ YAMAHA_DEVICE(0x7010, "UB99"),
+ QUIRK_RME_DIGIFACE(0x3f8c),
+ QUIRK_RME_DIGIFACE(0x3fa0),
+ 
++/*
++ * RME Fireface UC: one altsetting per speed (1x/2x/4x), each with fewer ADAT
++ * channels (S/MUX): 18, 14 and 12 channels on the wire. The PCMs have 18
++ * channels at every rate (missing channels are dropped or read as silence),
++ * so that the rate can change without a different channel count. Playback
++ * frames carry a frame counter in an extra slot 0, captured packets start
++ * with a 4-byte header.
++ * 176.4 kHz is left out: the device misplaces the second part of every
++ * playback packet there (measured), while 128 and 192 kHz play cleanly.
++ */
++#define RME_UC_PLAYBACK(alt, ch, rmask, rmin, rmax, ...) \
++{ \
++	QUIRK_DATA_AUDIOFORMAT(0) { \
++		.formats = SNDRV_PCM_FMTBIT_FLOAT_LE, \
++		.channels = 18, \
++		.wire_channels = (ch) + 1, \
++		.iface = 0, \
++		.altsetting = alt, \
++		.altset_idx = alt, \
++		.endpoint = 0x01, \
++		.ep_idx = 0, \
++		.ep_attr = USB_ENDPOINT_XFER_ISOC | USB_ENDPOINT_SYNC_ASYNC, \
++		.rates = rmask, \
++		.rate_min = rmin, \
++		.rate_max = rmax, \
++		.nr_rates = sizeof((unsigned int[]) { __VA_ARGS__ }) / \
++			    sizeof(unsigned int), \
++		.rate_table = (unsigned int[]) { __VA_ARGS__ }, \
++		.sync_ep = 0x82, \
++		.sync_iface = 0, \
++		.sync_altsetting = alt, \
++		.sync_ep_idx = 1, \
++		.implicit_fb = 1, \
++	}, \
++}
++
++#define RME_UC_CAPTURE(alt, ch, rmask, rmin, rmax, ...) \
++{ \
++	QUIRK_DATA_AUDIOFORMAT(0) { \
++		.formats = SNDRV_PCM_FMTBIT_FLOAT_LE, \
++		.channels = 18, \
++		.wire_channels = ch, \
++		.iface = 0, \
++		.altsetting = alt, \
++		.altset_idx = alt, \
++		.endpoint = 0x82, \
++		.ep_idx = 1, \
++		.ep_attr = USB_ENDPOINT_XFER_ISOC | USB_ENDPOINT_SYNC_ASYNC, \
++		.rates = rmask, \
++		.rate_min = rmin, \
++		.rate_max = rmax, \
++		.nr_rates = sizeof((unsigned int[]) { __VA_ARGS__ }) / \
++			    sizeof(unsigned int), \
++		.rate_table = (unsigned int[]) { __VA_ARGS__ }, \
++	}, \
++}
++
++#define RME_UC_RATES_1X	(SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | \
++			 SNDRV_PCM_RATE_48000)
++#define RME_UC_RATES_2X	(SNDRV_PCM_RATE_64000 | SNDRV_PCM_RATE_88200 | \
++			 SNDRV_PCM_RATE_96000)
++#define RME_UC_RATES_4X	SNDRV_PCM_RATE_KNOT
++
++#define QUIRK_RME_FIREFACE_UC(vid) \
++{ \
++	/* Fireface UC in "Mac" mode; only claim interface 0 */ \
++	.match_flags = USB_DEVICE_ID_MATCH_VENDOR | \
++		       USB_DEVICE_ID_MATCH_PRODUCT | \
++		       USB_DEVICE_ID_MATCH_INT_CLASS | \
++		       USB_DEVICE_ID_MATCH_INT_NUMBER, \
++	.idVendor = vid, \
++	.idProduct = 0x3fc6, \
++	.bInterfaceClass = USB_CLASS_VENDOR_SPEC, \
++	.bInterfaceNumber = 0, \
++	QUIRK_DRIVER_INFO { \
++		/* the USB product name ends with the serial number */ \
++		.vendor_name = "RME", \
++		.product_name = "Fireface UC", \
++		QUIRK_DATA_COMPOSITE { \
++			{ QUIRK_DATA_STANDARD_MIXER(0) }, \
++			RME_UC_PLAYBACK(1, 18, RME_UC_RATES_1X, 32000, 48000, \
++					32000, 44100, 48000), \
++			RME_UC_PLAYBACK(2, 14, RME_UC_RATES_2X, 64000, 96000, \
++					64000, 88200, 96000), \
++			RME_UC_PLAYBACK(3, 12, RME_UC_RATES_4X, 128000, 192000, \
++					128000, 192000), \
++			RME_UC_CAPTURE(1, 18, RME_UC_RATES_1X, 32000, 48000, \
++				       32000, 44100, 48000), \
++			RME_UC_CAPTURE(2, 14, RME_UC_RATES_2X, 64000, 96000, \
++				       64000, 88200, 96000), \
++			RME_UC_CAPTURE(3, 12, RME_UC_RATES_4X, 128000, 192000, \
++				       128000, 192000), \
++			/* MIDI ports 1/2, no AudioControl interface */ \
++			{ QUIRK_DATA_STANDARD_MIDI(2) }, \
++			QUIRK_COMPOSITE_END \
++		} \
++	} \
++}
++
++QUIRK_RME_FIREFACE_UC(0x0424),
++QUIRK_RME_FIREFACE_UC(0x2a39),
++
+ #undef USB_DEVICE_VENDOR_SPEC
+ #undef USB_AUDIO_DEVICE
+diff --git a/sound/usb/quirks.c b/sound/usb/quirks.c
+index e8ae34648..4a84eb414 100644
+--- a/sound/usb/quirks.c
++++ b/sound/usb/quirks.c
+@@ -192,8 +192,10 @@ static int create_fixed_stream_quirk(struct snd_usb_audio *chip,
+ 
+ 	if (fp->datainterval == 0)
+ 		fp->datainterval = snd_usb_parse_datainterval(chip, alts);
++	/* like stream.c: count all transactions of a high-bandwidth endpoint */
+ 	if (fp->maxpacksize == 0)
+-		fp->maxpacksize = le16_to_cpu(get_endpoint(alts, fp->ep_idx)->wMaxPacketSize);
++		fp->maxpacksize = usb_endpoint_max_periodic_payload(chip->dev,
++								    &alts->endpoint[fp->ep_idx]);
+ 	if (!fp->fmt_type)
+ 		fp->fmt_type = UAC_FORMAT_TYPE_I;
+ 
+@@ -1436,6 +1438,33 @@ static int snd_usb_rme_digiface_boot_quirk(struct usb_device *dev)
+ 	return 0;
+ }
+ 
++static int snd_usb_rme_fireface_uc_boot_quirk(struct usb_device *dev)
++{
++	/* Same sequence as hwInitHardware() of the macOS driver */
++	usb_set_interface(dev, 0, 1);
++
++	/* Enable 18 input and 18 playback channels */
++	for (int ch = 0; ch < 18; ch++) {
++		snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++				0x16, 0x40, 1, ch, NULL, 0);
++		snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++				0x16, 0x40, 1, ch + 0x20, NULL, 0);
++	}
++
++	/* Control register: set bit 11, clear bits 12, 13, 15 */
++	snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++			0x10, 0x40, 0x0800, 0xb800, NULL, 0);
++	snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++			0x20, 0x40, 1, 0, NULL, 0);
++
++	/* Unmute outputs */
++	snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++			0x14, 0x40, 0xffff, 0xc000, NULL, 0);
++
++	usb_set_interface(dev, 0, 0);
++	return 0;
++}
++
+ /*
+  * Setup quirks
+  */
+@@ -1665,6 +1694,11 @@ int snd_usb_apply_boot_quirk(struct usb_device *dev,
+ 	case USB_ID(0x2a39, 0x3f8c): /* RME Digiface USB */
+ 	case USB_ID(0x2a39, 0x3fa0): /* RME Digiface USB (alternate) */
+ 		return snd_usb_rme_digiface_boot_quirk(dev);
++	case USB_ID(0x0424, 0x3fc6): /* RME Fireface UC (old firmware) */
++	case USB_ID(0x2a39, 0x3fc6): /* RME Fireface UC */
++		if (get_iface_desc(intf->altsetting)->bInterfaceNumber == 0)
++			return snd_usb_rme_fireface_uc_boot_quirk(dev);
++		break;
+ 	}
+ 
+ 	return 0;
+@@ -1852,6 +1886,61 @@ static int rme_digiface_set_format_quirk(struct snd_usb_substream *subs)
+ 	return 0;
+ }
+ 
++#define RME_FIREFACE_UC_CLOCK	1600000000U
++
++static int rme_fireface_uc_set_format_quirk(struct snd_usb_substream *subs)
++{
++	struct usb_device *dev = subs->stream->chip->dev;
++	unsigned int rate = subs->data_endpoint->cur_rate;
++	unsigned int family, div, frac;
++
++	/*
++	 * Double and quad speed run on altsetting 2 and 3 (fewer ADAT
++	 * channels); the clock registers take the rate brought to 1x speed.
++	 */
++	if (rate > 96000)
++		rate /= 4;
++	else if (rate > 48000)
++		rate /= 2;
++
++	/* Captured packets: 4-byte header, then channel-planar samples */
++	if (subs->direction == SNDRV_PCM_STREAM_CAPTURE) {
++		subs->pkt_offset_adj = 4;
++		subs->planar_capture_quirk = 1;
++	}
++	/* Playback frames carry a frame counter in slot 0 */
++	if (subs->direction == SNDRV_PCM_STREAM_PLAYBACK) {
++		subs->frame_counter_quirk = 1;
++		subs->frame_counter = 0;
++		subs->data_endpoint->rme_uc_counter = true;
++	}
++
++	switch (rate) {
++	case 32000:
++		family = 0;
++		break;
++	case 44100:
++		family = 1;
++		break;
++	case 48000:
++		family = 2;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	/* Divider of a 1.6 GHz reference, 8 fractional bits (truncated) */
++	div = RME_FIREFACE_UC_CLOCK / rate;
++	frac = (RME_FIREFACE_UC_CLOCK % rate) * 256 / rate;
++
++	snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++			0x1b, 0x40, div & 0xffff, (frac << 8) | family, NULL, 0);
++	/* Rate family in bits 4-5 of the control register */
++	snd_usb_ctl_msg(dev, usb_sndctrlpipe(dev, 0),
++			0x10, 0x40, family << 4, 0x0030, NULL, 0);
++	return 0;
++}
++
+ void snd_usb_set_format_quirk(struct snd_usb_substream *subs,
+ 			      const struct audioformat *fmt)
+ {
+@@ -1882,6 +1971,10 @@ void snd_usb_set_format_quirk(struct snd_usb_substream *subs,
+ 	case USB_ID(0x2a39, 0x3fa0): /* RME Digiface USB (alternate) */
+ 		rme_digiface_set_format_quirk(subs);
+ 		break;
++	case USB_ID(0x0424, 0x3fc6): /* RME Fireface UC (old firmware) */
++	case USB_ID(0x2a39, 0x3fc6): /* RME Fireface UC */
++		rme_fireface_uc_set_format_quirk(subs);
++		break;
+ 	}
+ }
+ 

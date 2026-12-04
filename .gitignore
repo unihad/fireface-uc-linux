@@ -1,0 +1,16 @@
+# Signing key - NEVER commit
+kernel/mok/
+
+# Restored by kernel/setup.sh or git clone
+kernel/linux-*/
+vendor/
+
+# Build artifacts (only Kbuild and Makefile are versioned)
+kernel/build/*
+!kernel/build/Kbuild
+!kernel/build/Makefile
+
+.venv/
+__pycache__/
+*.wav
+*.raw

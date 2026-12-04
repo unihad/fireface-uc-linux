@@ -1,0 +1,31 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Checks whether the audio thread (data-loop.0) of the PipeWire daemon has real-time priority.
+# Without it any CPU load causes xruns (measured 2026-10-16: ~30/s at load 38; with
+# real-time 0, even under full load). After quick restarts of the PipeWire stack (restore.sh,
+# load-dev.sh) it was missing once.
+#   pw-rt-check          print the status, exit 1 without real-time
+#   pw-rt-check --fix    without real-time, restart PipeWire and check again
+set -u
+check() {
+    local pid tid
+    pid=$(systemctl --user show -p MainPID --value pipewire)
+    [ -n "$pid" ] && [ "$pid" != 0 ] || { echo "pipewire is not running"; return 1; }
+    for t in /proc/"$pid"/task/*; do
+        [ "$(cat "$t/comm" 2>/dev/null)" = data-loop.0 ] && tid=${t##*/}
+    done
+    [ -n "${tid:-}" ] || { echo "no data-loop.0 in pipewire ($pid)"; return 1; }
+    local pol
+    pol=$(chrt -p "$tid" | sed -n 's/.*policy: //p')
+    if [[ "$pol" == SCHED_OTHER* ]]; then
+        echo "WARNING: PipeWire audio thread without real-time ($pol) - expect xruns when playing live." \
+             "Fix: systemctl --user restart pipewire (or $0 --fix)"
+        return 1
+    fi
+    echo "PipeWire audio thread: $pol, priority $(chrt -p "$tid" | sed -n 's/.*priority: //p')"
+}
+if ! check && [ "${1:-}" = --fix ]; then
+    systemctl --user restart pipewire
+    sleep 3
+    check
+fi

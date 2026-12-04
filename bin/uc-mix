@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Scenes for the RME Fireface UC: save/load all controls (gains, levels, TotalMix matrix).
+
+    uc-mix save NAME      save the current state as a scene
+    uc-mix load NAME      load a scene
+    uc-mix list           list scenes
+    uc-mix rm NAME        delete a scene
+    uc-mix status         show the current state in short form (only what is routed/set)
+    uc-mix watch          service: save every change as scene "_zuletzt" and load it as soon
+                          as the UC (re)appears - plug-in, boot, driver reload
+    uc-mix install        set up and start "watch" as a systemd user service
+    uc-mix uninstall      remove the service again
+
+Scenes live in ~/.config/fireface-uc/szenen/ (alsactl format).
+"""
+import os
+import re
+import select
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCENES = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "fireface-uc" / "szenen"
+LAST = "_zuletzt"
+UNIT = "fireface-uc-mix.service"
+SAVE_DELAY = 2.0   # s after the last change
+APPEAR_DELAY = 1.5  # s after the card appears (wait for driver init and alsa-restore)
+MIX_0DB = 131
+OUTS = ["Line 1", "Line 2", "Line 3", "Line 4", "Line 5", "Line 6", "Phones L", "Phones R",
+        "SPDIF L", "SPDIF R"] + [f"ADAT {i}" for i in range(1, 9)]
+
+
+def card_id():
+    """ALSA card ID of the UC, or None."""
+    try:
+        for line in Path("/proc/asound/cards").read_text().splitlines():
+            m = re.match(r"\s*\d+ \[(\S+)\s*\]: USB-Audio - Fireface UC", line)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def card_token(card):
+    """Identifies this connection of the UC: card number + USB device number (changes on
+    unplug/replug). alsactl monitor does not notice when the card goes away."""
+    for d in Path("/sys/class/sound").glob("card*"):
+        try:
+            if (d / "id").read_text().strip() == card:
+                return d.name, (d / "device" / ".." / "devnum").read_text().strip()
+        except OSError:
+            pass
+    return None
+
+
+def need_card():
+    card = card_id()
+    if not card:
+        sys.exit("Fireface UC not found")
+    return card
+
+
+def scene_path(name):
+    if not re.fullmatch(r"[\w.-]+", name):
+        sys.exit(f"Invalid scene name: {name!r}")
+    return SCENES / f"{name}.state"
+
+
+def alsactl(action, path, card):
+    return subprocess.run(["alsactl", "-f", str(path), action, card],
+                          capture_output=True, text=True)
+
+
+def save(name, card=None, quiet=False):
+    card = card or need_card()
+    SCENES.mkdir(parents=True, exist_ok=True)
+    path = scene_path(name)
+    tmp = path.with_suffix(".tmp")
+    r = alsactl("store", tmp, card)
+    if r.returncode:
+        tmp.unlink(missing_ok=True)
+        if not quiet:
+            sys.exit(f"Saving failed: {r.stderr.strip()}")
+        return False
+    tmp.replace(path)
+    if not quiet:
+        print(f"Scene '{name}' saved")
+    return True
+
+
+def migrate(path, card):
+    """Brings a scene from an older driver build up to date:
+    - alsactl only restores a scene whose first line names the card ID ("state.<id> {").
+      Scenes saved under another ID - older driver builds put the serial number into it -
+      get the current one.
+    - Controls renamed since then get their new name ("Line 3/4 PAD Switch" is now
+      "Line 3/4 +4dBu Switch")."""
+    text = path.read_text()
+    new = re.sub(r"\Astate\.\S+ \{", f"state.{card} {{", text, count=1)
+    new = re.sub(r"name 'Line ([34]) PAD Switch'", r"name 'Line \1 +4dBu Switch'", new)
+    if new != text:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(new)
+        tmp.replace(path)
+
+
+def load(name, card=None, quiet=False):
+    card = card or need_card()
+    path = scene_path(name)
+    if not path.exists():
+        if not quiet:
+            sys.exit(f"Scene '{name}' does not exist (uc-mix list)")
+        return False
+    migrate(path, card)
+    r = alsactl("restore", path, card)
+    if r.returncode and not quiet:
+        sys.exit(f"Loading failed: {r.stderr.strip()}")
+    if not quiet:
+        print(f"Scene '{name}' loaded")
+    return r.returncode == 0
+
+
+def cmd_list():
+    if not SCENES.exists() or not any(SCENES.glob("*.state")):
+        print("No scenes saved")
+        return
+    for p in sorted(SCENES.glob("*.state")):
+        t = time.strftime("%Y-%m-%d %H:%M", time.localtime(p.stat().st_mtime))
+        print(f"{p.stem:24} {t}")
+
+
+# --- status ---------------------------------------------------------------
+
+def controls(card):
+    """{name: value} of all controls, via amixer contents."""
+    out = subprocess.run(["amixer", "-c", card, "contents"], capture_output=True, text=True).stdout
+    vals, name = {}, None
+    for line in out.splitlines():
+        m = re.match(r"numid=\d+,iface=\w+,name='(.*)'", line)
+        if m:
+            name = m.group(1)
+        elif name and line.strip().startswith(": values="):
+            v = line.split("=", 1)[1]
+            vals[name] = {"on": 1, "off": 0}.get(v, None) if not v.lstrip("-").isdigit() else int(v)
+            name = None
+    return vals
+
+
+def mix_db(v):
+    return "off" if v == 0 else f"{-65.5 + 0.5 * v:+.1f} dB"
+
+
+def out_db(v):
+    if v == 0:
+        return "muted"
+    return f"{v - 57:+.0f} dB" if v >= 5 else f"{-59.6 + 1.57 * v:+.1f} dB"
+
+
+def cmd_status():
+    card = need_card()
+    c = controls(card)
+    print(f"Fireface UC ({card})")
+    print("Inputs:")
+    for i, n in ((1, "Mic 1"), (2, "Mic 2")):
+        g = c.get(f"{n} Capture Volume")
+        p48 = " +48V" if c.get(f"{n} 48V Phantom Power Switch") else ""
+        print(f"  {n:8} Gain {g} dB{p48}")
+    for n in ("Line 3", "Line 4"):
+        g = c.get(f"{n} Capture Volume", 0)
+        sw = [s for s in ("Hi-Z", "+4dBu") if c.get(f"{n} {s} Switch")]
+        print(f"  {n:8} Gain {g / 2:g} dB" + (" " + "+".join(sw) if sw else ""))
+    print("Analog output levels:")
+    lv = [(f"Line {i}", c.get(f"Line Out {i} Playback Volume")) for i in range(1, 7)]
+    lv += [("Phones L", c.get("Phones Left Playback Volume")), ("Phones R", c.get("Phones Right Playback Volume"))]
+    print("  " + ", ".join(f"{n} {out_db(v)}" for n, v in lv if v is not None))
+    print("Matrix:")
+    other = 0
+    for i, o in enumerate(OUTS):
+        if f"{o} Mix Playback Volume" not in c:
+            continue
+        srcs = [(m.group(1), v) for k, v in c.items()
+                if (m := re.match(re.escape(o) + r" from (.+) Playback Volume$", k)) and v]
+        fader = c[f"{o} Mix Playback Volume"]
+        std = {f"PCM {i + 1}"} | ({"PCM 1"} if o == "Phones L" else {"PCM 2"} if o == "Phones R" else set())
+        if fader == MIX_0DB and {s for s, v in srcs if v == MIX_0DB} == std and len(srcs) == len(std):
+            other += 1
+            continue
+        print(f"  {o:9} (Fader {mix_db(fader)}): " + (", ".join(f"{s} {mix_db(v)}" for s, v in srcs) or "nothing"))
+    if other:
+        print(f"  {other} more outputs at default (PCM n -> output n, PCM 1/2 also to phones, 0 dB)")
+
+
+# --- watch / service -------------------------------------------------------
+
+def log(msg):
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def cmd_watch():
+    while True:
+        card = card_id()
+        if not card:
+            time.sleep(1)
+            continue
+        token = card_token(card)
+        log(f"Fireface UC appeared ({card}, {token})")
+        time.sleep(APPEAR_DELAY)
+        if load(LAST, card, quiet=True):
+            log(f"Scene '{LAST}' loaded")
+        mon = subprocess.Popen(["alsactl", "monitor", f"hw:{card}"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        deadline = None
+        while True:
+            timeout = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))
+            ready, _, _ = select.select([mon.stdout], [], [], timeout)
+            if ready:
+                if not mon.stdout.readline():
+                    break
+                deadline = time.monotonic() + SAVE_DELAY
+            elif deadline is not None and time.monotonic() >= deadline:
+                # Only save while it is still the same card (not the freshly
+                # initialised one after replugging)
+                if card_token(card) == token and save(LAST, card, quiet=True):
+                    log(f"Scene '{LAST}' saved")
+                deadline = None
+            if card_token(card) != token:
+                break
+        mon.kill()
+        mon.wait()
+        log("Fireface UC gone")
+
+
+def systemctl(*args):
+    subprocess.run(["systemctl", "--user", *args], check=True)
+
+
+def cmd_install():
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    (unit_dir / UNIT).write_text(f"""[Unit]
+Description=Fireface UC: save the control state and restore it after plug-in
+
+[Service]
+ExecStart={Path(__file__).resolve()} watch
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+""")
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", UNIT)
+    print(f"{UNIT} set up and started (log: journalctl --user -u {UNIT})")
+
+
+def cmd_uninstall():
+    subprocess.run(["systemctl", "--user", "disable", "--now", UNIT])
+    (Path.home() / ".config" / "systemd" / "user" / UNIT).unlink(missing_ok=True)
+    systemctl("daemon-reload")
+    print(f"{UNIT} removed")
+
+
+def main():
+    a = sys.argv[1:]
+    if a[:1] == ["save"] and len(a) == 2:
+        save(a[1])
+    elif a[:1] == ["load"] and len(a) == 2:
+        load(a[1])
+    elif a == ["list"]:
+        cmd_list()
+    elif a[:1] == ["rm"] and len(a) == 2:
+        p = scene_path(a[1])
+        if not p.exists():
+            sys.exit(f"Scene '{a[1]}' does not exist")
+        p.unlink()
+        print(f"Scene '{a[1]}' deleted")
+    elif a == ["status"]:
+        cmd_status()
+    elif a == ["watch"]:
+        cmd_watch()
+    elif a == ["install"]:
+        cmd_install()
+    elif a == ["uninstall"]:
+        cmd_uninstall()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()
